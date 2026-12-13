@@ -12,16 +12,23 @@ on:
         required: true
         default: 'main'
         type: string
+      signing_env:
+        description: 'Signing Key Environment (from Repo Settings -> Environments)'
+        required: true
+        type: environment
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    environment: ${{ inputs.signing_env }}
     steps:
       - name: Pull Target Flutter Repo
         env:
           TARGET_PAT: ${{ secrets.TARGET_PAT }}
+          REPO_URL: ${{ inputs.repo_url }}
+          BRANCH: ${{ inputs.branch }}
         run: |
-          REPO=$(echo "${{ inputs.repo_url }}" | xargs)
+          REPO=$(printf '%s' "$REPO_URL" | xargs)
           echo "REPO_HASH=$(printf '%s' "$REPO" | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
 
           if [ -n "$TARGET_PAT" ] && [[ "$REPO" == https://* ]]; then
@@ -30,7 +37,7 @@ jobs:
             AUTH_REPO="$REPO"
           fi
 
-          git clone --depth 1 --branch "${{ inputs.branch }}" -- "$AUTH_REPO" app
+          git clone --depth 1 --branch "$BRANCH" -- "$AUTH_REPO" app
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -59,11 +66,86 @@ jobs:
           restore-keys: |
             flutter-${{ env.REPO_HASH }}-
 
+      - name: Prepare Persistent Release Keystore
+        env:
+          SIGNING_ENV: ${{ inputs.signing_env }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ]; then
+            echo "::error::Missing signing secrets in environment '$SIGNING_ENV'. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n\t ' | base64 --decode > "$KEYSTORE_PATH"
+          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+          if [ ! -f app/android/key.properties ]; then
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
+              "$ANDROID_KEYSTORE_PASSWORD" "$KEY_PASS" "$ANDROID_KEY_ALIAS" "$KEYSTORE_PATH" > app/android/key.properties
+            echo "CREATED_KEY_PROPERTIES=true" >> "$GITHUB_ENV"
+          fi
+
       - name: Build ARM64 Release APK
         working-directory: app
         run: |
           flutter pub get
           flutter build apk --release --target-platform android-arm64
+
+      - name: Sign Release APK with Persistent Key
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $SDK_ROOT/build-tools"
+            exit 1
+          fi
+
+          ZIPALIGN="$(dirname "$APKSIGNER")/zipalign"
+          APK_INPUT="app/build/app/outputs/flutter-apk/app-release.apk"
+          APK_SIGNED="app/build/app/outputs/flutter-apk/app-release-signed.apk"
+          export KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+
+          if [ ! -f "$APK_INPUT" ]; then
+            echo "::error::Built APK not found at $APK_INPUT"
+            exit 1
+          fi
+
+          if [ -x "$ZIPALIGN" ] && ! "$ZIPALIGN" -c -p 4 "$APK_INPUT" >/dev/null 2>&1; then
+            APK_ALIGNED="$RUNNER_TEMP/app-aligned.apk"
+            "$ZIPALIGN" -f -p 4 "$APK_INPUT" "$APK_ALIGNED"
+            APK_INPUT="$APK_ALIGNED"
+          fi
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASS \
+            --out "$APK_SIGNED" \
+            "$APK_INPUT"
+
+          "$APKSIGNER" verify --print-certs "$APK_SIGNED"
+          mv -f "$APK_SIGNED" "app/build/app/outputs/flutter-apk/app-release.apk"
+
+      - name: Cleanup Temporary Signing Files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/release-keystore.jks" "$RUNNER_TEMP/app-aligned.apk"
+          if [ "${CREATED_KEY_PROPERTIES:-}" = "true" ]; then
+            rm -f app/android/key.properties
+          fi
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
