@@ -56,6 +56,96 @@ jobs:
         with:
           cache-provider: basic
 
+      - name: Configure Gradle Maven Central Mirror
+        run: |
+          GRADLE_HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$GRADLE_HOME_DIR/init.d"
+          cat > "$GRADLE_HOME_DIR/init.d/maven_central_mirror.gradle" << 'EOF'
+          def central = ~/^https:\/\/(repo\.maven\.apache\.org|repo1\.maven\.org)\/maven2\/?/
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def fallbackName = 'mavenCentralBehindMirror'
+          def mirrorAheadName = 'googleCentralMirrorAheadOfPortal'
+
+          def addFallback = { RepositoryHandler repositories ->
+              if (repositories.findByName(fallbackName) == null) {
+                  repositories.maven {
+                      name = fallbackName
+                      url = 'https://repo.maven.apache.org/maven2/'
+                  }
+              }
+          }
+
+          def toMirror = { RepositoryHandler repositories ->
+              def hasFallback = false
+              repositories.all { repository ->
+                  if (repository.name == fallbackName || repository.name == mirrorAheadName) {
+                      return
+                  }
+                  if (repository instanceof MavenArtifactRepository) {
+                      def url = repository.url.toString()
+                      if (url =~ central) {
+                          repository.url = url.replaceFirst(central, mirror)
+                          if (!hasFallback) {
+                              hasFallback = true
+                              addFallback(repositories)
+                              return
+                          }
+                      }
+                  }
+                  def last = repositories.findByName(fallbackName)
+                  if (hasFallback && last != null && !repositories.last().is(last)) {
+                      repositories.remove(last)
+                      repositories.add(last)
+                  }
+              }
+          }
+
+          beforeSettings { settings ->
+              toMirror(settings.buildscript.repositories)
+              toMirror(settings.pluginManagement.repositories)
+              toMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          settingsEvaluated { settings ->
+              def pluginRepos = settings.pluginManagement.repositories
+              if (pluginRepos.isEmpty()) {
+                  pluginRepos.maven {
+                      name = mirrorAheadName
+                      url = mirror
+                  }
+                  addFallback(pluginRepos)
+                  pluginRepos.gradlePluginPortal()
+              } else {
+                  def list = pluginRepos.toList()
+                  def portalIdx = list.findIndexOf {
+                      it instanceof MavenArtifactRepository &&
+                          it.url.toString().contains('plugins.gradle.org')
+                  }
+                  def mirrorIdx = list.findIndexOf {
+                      it instanceof MavenArtifactRepository &&
+                          it.url.toString().startsWith(mirror)
+                  }
+                  if (portalIdx >= 0 && (mirrorIdx < 0 || mirrorIdx > portalIdx)) {
+                      if (mirrorIdx < 0) {
+                          pluginRepos.maven {
+                              name = mirrorAheadName
+                              url = mirror
+                          }
+                          addFallback(pluginRepos)
+                      }
+                      def portalRepo = list[portalIdx]
+                      pluginRepos.remove(portalRepo)
+                      pluginRepos.add(portalRepo)
+                  }
+              }
+          }
+
+          allprojects { project ->
+              toMirror(project.buildscript.repositories)
+              toMirror(project.repositories)
+          }
+          EOF
+
       - name: Restore Project Build Cache
         uses: actions/cache@v4
         with:
