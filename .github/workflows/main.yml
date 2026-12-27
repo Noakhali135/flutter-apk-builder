@@ -12,15 +12,10 @@ on:
         required: true
         default: 'main'
         type: string
-      signing_env:
-        description: 'Signing Key Environment (from Repo Settings -> Environments)'
-        required: true
-        type: environment
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    environment: ${{ inputs.signing_env }}
     steps:
       - name: Pull Target Flutter Repo
         env:
@@ -28,11 +23,13 @@ jobs:
           REPO_URL: ${{ inputs.repo_url }}
           BRANCH: ${{ inputs.branch }}
         run: |
+          set -euo pipefail
           REPO=$(printf '%s' "$REPO_URL" | xargs)
+          PAT=$(printf '%s' "${TARGET_PAT:-}" | xargs)
           echo "REPO_HASH=$(printf '%s' "$REPO" | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
 
-          if [ -n "$TARGET_PAT" ] && [[ "$REPO" == https://* ]]; then
-            AUTH_REPO="https://x-access-token:${TARGET_PAT}@${REPO#https://}"
+          if [ -n "$PAT" ] && [ "$PAT" != "." ] && [[ "$REPO" == https://* ]]; then
+            AUTH_REPO="https://x-access-token:${PAT}@${REPO#https://}"
           else
             AUTH_REPO="$REPO"
           fi
@@ -134,15 +131,15 @@ jobs:
 
       - name: Prepare Persistent Release Keystore
         env:
-          SIGNING_ENV: ${{ inputs.signing_env }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          KEY_ALIAS="$(printf '%s' "$ANDROID_KEY_ALIAS" | xargs)"
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
-            echo "::error::Missing signing secrets in environment '$SIGNING_ENV'."
+          set -euo pipefail
+          KEY_ALIAS="$(printf '%s' "${ANDROID_KEY_ALIAS:-}" | xargs)"
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Missing signing secrets in Repository secrets."
             exit 1
           fi
 
@@ -153,7 +150,7 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n\t ' | base64 --decode > "$KEYSTORE_PATH"
 
           if ! keytool -J-Duser.language=en -list -v -keystore "$KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$KEY_ALIAS" 2>/dev/null | grep -q "PrivateKeyEntry"; then
-            echo "::error::Alias '$KEY_ALIAS' was not found as a PrivateKeyEntry in the keystore for environment '$SIGNING_ENV'."
+            echo "::error::Alias '$KEY_ALIAS' was not found as a PrivateKeyEntry in the keystore."
             exit 1
           fi
 
@@ -169,7 +166,6 @@ jobs:
       - name: Build ARM64 Release APK
         working-directory: app
         env:
-          SIGNING_ENV: ${{ inputs.signing_env }}
           ALOKMOY_API_URL: ${{ secrets.ALOKMOY_API_URL }}
           ALOKMOY_GOOGLE_WEB_CLIENT_ID: ${{ secrets.ALOKMOY_GOOGLE_WEB_CLIENT_ID }}
         run: |
@@ -178,7 +174,7 @@ jobs:
           GOOGLE_ID="$(printf '%s' "${ALOKMOY_GOOGLE_WEB_CLIENT_ID:-}" | xargs)"
 
           if [ -f lib/config/api_config.dart ] && [ -z "$GOOGLE_ID" ]; then
-            echo "::error::Missing ALOKMOY_GOOGLE_WEB_CLIENT_ID in environment '$SIGNING_ENV' secrets."
+            echo "::error::Missing ALOKMOY_GOOGLE_WEB_CLIENT_ID in Repository secrets."
             exit 1
           fi
 
